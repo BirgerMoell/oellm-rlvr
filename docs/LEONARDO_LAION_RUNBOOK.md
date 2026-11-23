@@ -30,7 +30,7 @@ using Harbor agentic tasks that run in apptainer-style sandboxes.
 | Validate tasks: oracle must pass, nop must fail | done, **741 of 984 usable** |
 | Roll out a model against the tasks and score it | working |
 | Find tasks with mixed pass/fail outcomes | first pass: 12 tasks, a lower bound; rerun pending |
-| Port the SkyRL training step | **not started** |
+| Port the SkyRL training step | **smoke-tested** (job 64841156: Qwen3-1.7B, 3 tasks x 4 samples, 2 GRPO steps, weight sync 1 to 2, 27 trials scored, checkpoints written; rewards 0 as expected for that model). Scripts: `leonardo_skyrl_bootstrap.sbatch`, `leonardo_laion_skyrl_train.sbatch`. Not yet run with a 9B model or on mixed-outcome tasks |
 | The other 11 datasets in the collection | not started |
 
 No training has happened. The reason to hold off is data, not code: with Prelude-9B-SFT-v2 only about 8 % of scored trials pass.
