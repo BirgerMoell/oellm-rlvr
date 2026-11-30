@@ -19,13 +19,17 @@ class Topology:
     tensor_parallel_size: int
     data_parallel_ranks: int
     samples_per_step: int
+    reward_model_nodes: int = 0
+    reward_model_gpus: int = 0
+    reward_model_servers: int = 0
 
     def as_dict(self) -> dict[str, int]:
         return asdict(self)
 
 
 def build_topology(config: RunConfig) -> Topology:
-    capacity = config.platform.nodes * config.platform.gpus_per_node
+    capacity = config.ray_nodes * config.platform.gpus_per_node - config.shared_rm_gpus
+    rm = config.reward_model
     learners = sum(config.training.learner_gpus_per_node)
     logical_rollout = config.rollout.engines * config.rollout.tensor_parallel_size
     rollout = 0 if config.rollout.colocate_with_learner else logical_rollout
@@ -43,4 +47,7 @@ def build_topology(config: RunConfig) -> Topology:
         tensor_parallel_size=config.rollout.tensor_parallel_size,
         data_parallel_ranks=learners // config.training.sequence_parallel_size,
         samples_per_step=config.rollout.unique_prompts * config.rollout.samples_per_prompt,
+        reward_model_nodes=rm.nodes if rm else 0,
+        reward_model_gpus=config.reward_model_gpus,
+        reward_model_servers=config.reward_model_servers,
     )

@@ -1,0 +1,119 @@
+version: 1
+# 8-node (64-GPU) RLAIF pilot on LUMI standard-g (8h walltime, 512 steps):
+# birgermoell/oellm-9b-256k-stage5-e8-search-rl-step160 (967d18b) with random 50/50 mixed direct/thinking per prompt
+# (ChatML v2.1 hard switch: enable_thinking=False -> direct vs enable_thinking=True -> prompt-side <think>\n),
+# rewarded by the v2 Gemma 4 31B RM (g31-v2-full-soft-lr2e-6-hlr1e-4).
+# Layout:
+# - Nodes 0-3: 32 Learners (learner_gpus_per_node: [8, 8, 8, 8], 32-way ZeRO-3, GPU AdamW)
+# - Nodes 4-6: 24 vLLM rollout engines (3 nodes x 8 GPUs, pipelined inter-node + intra-node binomial sync)
+# - Node 7:    4x TP=2 RM servers (1 dedicated RM node, 8 GPUs)
+# Schedule: 512 updates x 128 unique prompts x 8 responses/group = 524,288 episodes.
+name: rlaif-e8-8n
+platform:
+  accelerator: rocm
+  nodes: 8
+  gpus_per_node: 8
+  container: /appl/local/laifs/containers/lumi-multitorch-u24r70f21m50t210-20261123_101228/lumi-multitorch-full-u24r70f21m50t210-20261123_101228.sif
+  account: ${OELLM_ACCOUNT}
+  partition: standard-g
+  walltime: "08:00:00"
+  cpus_per_task: 56
+  memory: 480G
+  binds: [/pfs, /scratch, /flash, /project, /projappl, /appl, /var/spool/slurmd, /boot]
+  network_interface: hsn
+  python_path: ["${OELLM_SCRATCH}/oellm-rl/runtime/tmax-overlay", "${OELLM_SCRATCH}/oellm-rl/runtime/olmo-core/src"]
+backend:
+  repo_path: ${OELLM_SCRATCH}/oellm-rl/tmax-reproduction
+  commit: 3f80d37042402b8363f39c9535723b0d4cb8de54
+  python: /opt/venv/bin/python
+  ray_bin: scripts/ray_module.sh
+  extra_args: [--save_filtered_rollouts, --gather_whole_model, "False", --deepspeed_offload_optimizer, "False",
+               --lr_scheduler_type, "constant_with_warmup", --warmup_ratio, "0.01",
+               --eval_on_step_0, "True", --local_eval_every, "32",
+               --keep_last_n_checkpoints, "2",
+               --wandb_project, "prelude-rlaif",
+               --stop_strings, "<|im_start|>", "<start_of_turn>",
+               --dataset_mixer_eval_list, "${OELLM_SCRATCH}/oellm-rl/data/rlaif/prelude-e8-search-rl-mixed/eval_medium.parquet", "1.0",
+               --dataset_mixer_eval_list_splits, train]
+model:
+  name_or_path: local/prelude-e8-search-rl-mixed
+  local_path: ${OELLM_SCRATCH}/oellm-rl/models/prelude-e8-search-rl-mixed
+  revision: 967d18b3157a7dc8a87b91fd53d607ca22af7123
+  stage_to_local: true
+  max_prompt_tokens: 16384
+  response_tokens: 8192
+  per_turn_tokens: 8192
+  pack_length: 24576
+datasets:
+  - path: ${OELLM_SCRATCH}/oellm-rl/data/rlaif/prelude-e8-search-rl-mixed/train.parquet
+    weight: 1.0
+    split: train
+task:
+  kind: math
+  max_steps: 1
+  pool_size: 64
+rollout:
+  engines: 24
+  tensor_parallel_size: 1
+  weight_transfer: hierarchical
+  unique_prompts: 128
+  samples_per_prompt: 8
+  temperature: 1.0
+  gpu_memory_utilization: 0.85
+  inference_batch_size: 96
+  async_steps: 3
+  max_result_age_steps: 32
+  active_sampling: true
+  inflight_updates: true
+  enable_prefix_caching: true
+  enforce_eager: false
+  gdn_prefill_backend: null
+training:
+  learner_gpus_per_node: [8, 8, 8, 8]
+  sequence_parallel_size: 1
+  learning_rate: 1.5e-6
+  total_episodes: 524288    # 512 updates x 128 prompts x 8 samples
+  epochs: 1
+  deepspeed_stage: 3
+  loss: dapo
+  beta: 0.01
+  save_freq: 64
+  checkpoint_state_freq: 32
+  checkpoint_state_directory: ${OELLM_SCRATCH}/oellm-rl/outputs/rlaif-prelude-e8-search-rl-mixed-8node-state
+  gradient_checkpointing: true
+  use_liger_loss: true
+  learner_initialization_timeout_seconds: 900
+output:
+  directory: ${OELLM_SCRATCH}/oellm-rl/outputs/rlaif-prelude-e8-search-rl-mixed-8node
+  rollout_directory: ${OELLM_SCRATCH}/oellm-rl/rollouts/rlaif-prelude-e8-search-rl-mixed-8node
+  experiment_name: rlaif_prelude_e8_search_rl_mixed_8n
+  with_tracking: true
+  wandb_mode: offline
+  wandb_entity: local
+  save_trainer_logprobs: false
+reward_model:
+  path: ${OELLM_SCRATCH}/oellm-rl/models/rm-g31-v2-full-soft-lr2e-6-hlr1e-4
+  container: /appl/local/laifs/containers/lumi-multitorch-u24r72f21m50t211-20261028_090706/lumi-multitorch-full-u24r72f21m50t211-20261028_090706.sif
+  nodes: 1
+  tensor_parallel_size: 2
+  truncated_reward: -4.0
+  no_answer_reward: -4.0
+environment:
+  HF_HOME: ${OELLM_SCRATCH}/oellm-rl/hf-cache
+  HF_HUB_OFFLINE: "1"
+  HF_DATASETS_OFFLINE: "1"
+  TRANSFORMERS_OFFLINE: "1"
+  VLLM_NO_USAGE_STATS: "1"
+  LITELLM_LOCAL_MODEL_COST_MAP: "True"
+  OELLM_PATCH_RAY_ROCM_VISIBILITY: "1"
+  OELLM_PATCH_VLLM_WEIGHT_UPDATE: "1"
+  OELLM_PATCH_MCP_STREAMABLE_HTTP: "1"
+  OELLM_PATCH_POLICY_CPU_ADAM: "1"
+  OELLM_PATCH_REWARD_MODEL_VERIFIER: "1"
+  OELLM_RM_REQUIRE_NONEMPTY_THINK: "1"
+  OELLM_PATCH_CHUNKED_LOGPROBS: "1"
+  OELLM_PATCH_BALANCED_PACKING: "1"
+  OELLM_PATCH_FAST_TILED_GRPO: "1"
+  OELLM_PATCH_PACKED_WEIGHT_SYNC: "1"
+  OELLM_PATCH_ZERO3_REF_CHECKPOINT: "1"
+  OELLM_HIERARCHICAL_TREE: "binomial"

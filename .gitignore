@@ -9,10 +9,12 @@ dist/
 logs/
 outputs/
 rollouts/
+rendered/
 *.sbatch.rendered
 .DS_Store
 
 # site settings (account, personal paths)
 leonardo.env
+lumi.env
 data/eu-qa-raw/
 data/eu-tasks/

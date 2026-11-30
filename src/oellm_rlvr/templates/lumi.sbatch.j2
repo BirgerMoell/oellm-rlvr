@@ -15,6 +15,9 @@
 #SBATCH --error=logs/%j.%x.err
 
 set -euo pipefail
+# LUMI login/compute hosts export SSL_CERT_FILE=/etc/ssl/ca-bundle.pem, which does not exist inside
+# Ubuntu-based Singularity containers and breaks httpx/OpenAI clients inside Ray workers.
+unset SSL_CERT_FILE REQUESTS_CA_BUNDLE CURL_CA_BUNDLE NODE_EXTRA_CA_CERTS
 module purge
 {{ module_lines }}
 
@@ -26,9 +29,12 @@ CONTAINER={{ config.platform.container | tojson }}
 BIND={{ bind_value | tojson }}
 RAY_PORT={{ config.platform.ray_port }}
 GPUS_PER_NODE={{ config.platform.gpus_per_node }}
-PYTHON_BIN={{ config.backend.python | tojson }}
-RAY_BIN="$(dirname "$PYTHON_BIN")/ray"
-VENV_SITE="$(dirname "$PYTHON_BIN")/../lib/python3.12/site-packages"
+export PYTHON_BIN={{ config.backend.python | tojson }}
+{% if config.backend.ray_bin %}RAY_BIN={{ config.backend.ray_bin | tojson }}
+[[ "$RAY_BIN" == /* ]] || RAY_BIN="$CONTROL_ROOT/$RAY_BIN"
+{% else %}RAY_BIN="$(dirname "$PYTHON_BIN")/ray"
+{% endif %}VENV_SITE="$(dirname "$PYTHON_BIN")/../lib/python3.12/site-packages"
+EXTRA_PYTHONPATH={{ config.platform.python_path | join(":") | tojson }}
 
 mkdir -p logs {{ config.output.directory | tojson }} {{ config.output.rollout_directory | tojson }}
 test -r "$CONFIG"
@@ -48,6 +54,14 @@ singularity exec -B "$BIND" "$CONTAINER" env \
 {% endif %}
 
 mapfile -t NODES < <(scontrol show hostnames "$SLURM_JOB_NODELIST")
+# The Ray cluster uses the first nodes; dedicated reward-model servers (if any) the last ones.
+# When reward_model.nodes == 0, reward-model servers share the last Ray node on its upper GPUs.
+{% if config.reward_model %}RAY_NNODES={{ config.ray_nodes }}
+RM_NNODES={{ config.reward_model.nodes }}
+{% if config.reward_model.nodes > 0 %}RM_NODELIST="$(IFS=,; echo "${NODES[*]:$RAY_NNODES}")"
+{% else %}RM_NODELIST="${NODES[$((RAY_NNODES - 1))]}"
+{% endif %}{% else %}RAY_NNODES="$SLURM_NNODES"
+{% endif %}RAY_NODELIST="$(IFS=,; echo "${NODES[*]:0:$RAY_NNODES}")"
 HEAD_NODE="${NODES[0]}"
 HEAD_IP="$(srun --overlap --nodes=1 --ntasks=1 -w "$HEAD_NODE" getent hosts "$HEAD_NODE" | awk 'NR==1 {print $1}')"
 RAY_ADDRESS="${HEAD_IP}:${RAY_PORT}"
@@ -55,10 +69,13 @@ RAY_TMP="/tmp/oellm-ray-${SLURM_JOB_ID}"
 
 export PYTHONUNBUFFERED=1
 export RAY_USAGE_STATS_ENABLED=0
-# Singularity inherits the host PYTHONPATH when this variable is overridden,
-# which can mask the LUMI image's /opt/venv packages. Keep that image runtime
-# explicit before adding the control plane and pinned backend sources.
-export PYTHONPATH="${CONTROL_ROOT}/src:${BACKEND_ROOT}:${VENV_SITE}:/opt/venv/lib/python3.12/site-packages:${PYTHONPATH:-}"
+# The LAIFS image defines its own PYTHONPATH (/opt/venv site-packages), which
+# takes precedence over the host's inside the container. Every singularity step
+# that needs the control plane, the backend or the path-only runtime therefore
+# passes this value explicitly (env PYTHONPATH="$PYTHONPATH"). It keeps the image
+# runtime after the control plane and the pinned backend sources. Host-side
+# python3 (SLES, 3.6) runs with -I so that it ignores this path.
+export PYTHONPATH="${CONTROL_ROOT}/src:${BACKEND_ROOT}${EXTRA_PYTHONPATH:+:$EXTRA_PYTHONPATH}:${VENV_SITE}:/opt/venv/lib/python3.12/site-packages:${PYTHONPATH:-}"
 export PATH="$(dirname "$PYTHON_BIN"):$PATH"
 export RAY_ADDRESS
 export RAY_TMPDIR="$RAY_TMP"
@@ -76,7 +93,10 @@ export VLLM_ALLOW_INSECURE_SERIALIZATION=1
 export VLLM_DISABLE_COMPILE_CACHE=1
 export VLLM_USE_V1=1
 export OELLM_WEIGHT_TRANSFER={{ config.rollout.weight_transfer | tojson }}
-export OELLM_LEARNER_INIT_TIMEOUT_SECONDS={{ config.training.learner_initialization_timeout_seconds }}
+{% if config.rollout.max_result_age_steps %}# TMAX's stale-result limit (default async_steps), which otherwise drops the groups with long answers
+export OELLM_MAX_RESULT_AGE_STEPS={{ config.rollout.max_result_age_steps }}
+{% endif %}{% if config.rollout.inference_batch_size %}export OELLM_VLLM_INFERENCE_BATCH_SIZE={{ config.rollout.inference_batch_size }}
+{% endif %}export OELLM_LEARNER_INIT_TIMEOUT_SECONDS={{ config.training.learner_initialization_timeout_seconds }}
 export NCCL_CUMEM_ENABLE=0
 {% if config.platform.accelerator == "rocm" %}# Avoid the current LAIF hwloc AMD-SMI discovery SIGFPE in concurrent workers.
 export HWLOC_COMPONENTS=-rsmi
@@ -107,7 +127,7 @@ export TMPDIR="$JOB_TMPDIR"
 export OELLM_MODEL_SOURCE={{ config.model.local_path | tojson }}
 export OELLM_STAGED_MODEL_PATH="$JOB_TMPDIR/model"
 echo "Staging model to node-local storage: $OELLM_MODEL_SOURCE -> $OELLM_STAGED_MODEL_PATH"
-srun --label --nodes="$SLURM_NNODES" --ntasks="$SLURM_NNODES" --ntasks-per-node=1 --gpu-bind=none \
+srun --label --nodes="$RAY_NNODES" --ntasks="$RAY_NNODES" -w "$RAY_NODELIST" --ntasks-per-node=1 --gpu-bind=none \
   bash -c 'set -euo pipefail; mkdir -p "$OELLM_STAGED_MODEL_PATH"; cp -a "$OELLM_MODEL_SOURCE"/. "$OELLM_STAGED_MODEL_PATH"/; test -s "$OELLM_STAGED_MODEL_PATH/config.json"; find "$OELLM_STAGED_MODEL_PATH" -maxdepth 1 -name "*.safetensors" -type f -size +1G -print -quit | grep -q .'
 {% endif %}
 
@@ -115,24 +135,69 @@ cleanup() {
   if [[ -n "${RAY_STEP_PID:-}" ]]; then kill "$RAY_STEP_PID" 2>/dev/null || true; fi
   if [[ -n "${CODE_API_PID:-}" ]]; then kill "$CODE_API_PID" 2>/dev/null || true; fi
   if [[ -n "${SEARCH_API_PID:-}" ]]; then kill "$SEARCH_API_PID" 2>/dev/null || true; fi
+  if [[ -n "${RM_STEP_PID:-}" ]]; then kill "$RM_STEP_PID" 2>/dev/null || true; fi
 }
 trap cleanup EXIT INT TERM
+{% if config.reward_model %}{% set rm = config.reward_model %}
+# Learned reward model (RLAIF, docs/rlaif.md): {{ config.platform.gpus_per_node // rm.tensor_parallel_size }} servers
+# per node on the last {{ rm.nodes }} node(s), outside the Ray cluster, in their own container (vLLM >= 0.26). They
+# load while Ray starts. The reward_model verifier in the rollout actors finds them in the registry and sends the
+# per-job token, which only this user can read. The variables below reach the driver and the Ray workers. A
+# reward-model failure that must stop the run is written to OELLM_RM_FATAL_FILE; the watchdog at the end acts on it.
+RM_RUN={{ (config.output.directory ~ "/reward_model") | tojson }}
+export OELLM_RM_REGISTRY="$RM_RUN/registry-${SLURM_JOB_ID}"
+export OELLM_RM_TOKEN_FILE="$RM_RUN/secrets/token-${SLURM_JOB_ID}"
+export OELLM_RM_FATAL_FILE="$RM_RUN/fatal-${SLURM_JOB_ID}.json"
+export OELLM_RM_WEIGHT={{ rm.weight }}
+export OELLM_RM_TRUNCATED_REWARD={{ rm.truncated_reward }}
+export OELLM_RM_NO_ANSWER_REWARD={{ rm.no_answer_reward }}
+export OELLM_RM_NOT_SCORED_REWARD={{ rm.not_scored_reward }}
+export OELLM_RM_DEADLINE_SECONDS={{ rm.deadline_seconds }}
+export OELLM_RM_BREAKER_FAILURES={{ rm.breaker_failures }}
+export OELLM_RM_BREAKER_WINDOW={{ rm.breaker_window }}
+export OELLM_RM_TIMEOUT={{ rm.request_timeout_seconds }}
+{% if config.model.local_path and config.model.stage_to_local %}export OELLM_RM_POLICY_TOKENIZER="$OELLM_STAGED_MODEL_PATH"
+{% else %}export OELLM_RM_POLICY_TOKENIZER={{ (config.model.local_path or config.model.name_or_path) | tojson }}
+{% endif %}mkdir -p "$OELLM_RM_REGISTRY" "$RM_RUN/logs" "$RM_RUN/secrets"
+chmod 700 "$RM_RUN/secrets"
+(umask 077; python3 -I -c 'import secrets; print(secrets.token_hex(32))' > "$OELLM_RM_TOKEN_FILE")
+RM_SERVERS={{ config.reward_model_servers }}
+{% if rm.nodes > 0 %}srun --label --nodes="$RM_NNODES" --ntasks="$RM_NNODES" --ntasks-per-node=1 -w "$RM_NODELIST" --gpu-bind=none \
+  --gpus-per-task={% if config.platform.accelerator == "rocm" %}mi250:{% endif %}"$GPUS_PER_NODE" \
+  env CONTROL_ROOT="$CONTROL_ROOT" RM={{ rm.path | tojson }} RM_CONTAINER={{ rm.container | tojson }} \
+  REGISTRY="$OELLM_RM_REGISTRY" TOKEN_FILE="$OELLM_RM_TOKEN_FILE" LOG_DIR="$RM_RUN/logs" BIND="$BIND" \
+  TP={{ rm.tensor_parallel_size }} GPUS="$GPUS_PER_NODE" PORT={{ rm.port }} RM_STAGE={{ 1 if rm.stage_to_local else 0 }} \
+  bash "$CONTROL_ROOT/scripts/reward_model_node.sh" &
+RM_STEP_PID=$!
+echo "Starting $RM_SERVERS reward-model servers on $RM_NODELIST"
+{% else %}echo "Will co-locate $RM_SERVERS reward-model servers (GPUs $((GPUS_PER_NODE - {{ config.shared_rm_gpus }}))..$((GPUS_PER_NODE - 1))) with Ray on $RM_NODELIST"
+{% endif %}{% endif %}
 {% if config.code_api %}
 # Code execution server for the single-turn code reward, one per node (rewards are computed in the vLLM actors).
 # Model-written programs run in a contained container: no home, no project or scratch directories, the backend
-# code and its venv read-only, a private /tmp as working directory, and the server on 127.0.0.1 only (exclusive
-# nodes, so the loopback is not shared with other users).
-BACKEND_VENV="$(readlink -f "$BACKEND_ROOT/.venv")"
-BACKEND_PY_HOME="$(dirname "$(dirname "$(readlink -f "$PYTHON_BIN")")")"
-srun --label --overlap --gpu-bind=none --nodes="$SLURM_NNODES" --ntasks="$SLURM_NNODES" --ntasks-per-node=1 \
-  singularity exec --contain --cleanenv --no-home --pwd /tmp \
-  -B "$BACKEND_ROOT:$BACKEND_ROOT:ro" -B "$BACKEND_VENV:$BACKEND_VENV:ro" -B "$BACKEND_PY_HOME:$BACKEND_PY_HOME:ro" \
-  "$CONTAINER" env PYTHONPATH="$BACKEND_ROOT" "$PYTHON_BIN" -m uvicorn open_instruct.code_utils.api:app \
+# code (and its venv, or the path-only runtime) read-only, a private /tmp as working directory, and the server on
+# 127.0.0.1 only (exclusive nodes, so the loopback is not shared with other users).
+CODE_BINDS=(-B "$BACKEND_ROOT:$BACKEND_ROOT:ro")
+CODE_PYTHONPATH="$BACKEND_ROOT"
+if [[ -d "$BACKEND_ROOT/.venv" ]]; then
+  # uv layout (Leonardo): the backend venv and its interpreter's installation
+  BACKEND_VENV="$(readlink -f "$BACKEND_ROOT/.venv")"
+  BACKEND_PY_HOME="$(dirname "$(dirname "$(readlink -f "$PYTHON_BIN")")")"
+  CODE_BINDS+=(-B "$BACKEND_VENV:$BACKEND_VENV:ro" -B "$BACKEND_PY_HOME:$BACKEND_PY_HOME:ro")
+elif [[ -n "$EXTRA_PYTHONPATH" ]]; then
+  # the image's python (LUMI) with a path-only runtime; never bind a host interpreter over the image
+  IFS=: read -ra CODE_EXTRA <<< "$EXTRA_PYTHONPATH"
+  for dir in "${CODE_EXTRA[@]}"; do CODE_BINDS+=(-B "$dir:$dir:ro"); done
+  CODE_PYTHONPATH="$BACKEND_ROOT:$EXTRA_PYTHONPATH"
+fi
+srun --label --overlap --gpu-bind=none --nodes="$RAY_NNODES" --ntasks="$RAY_NNODES" -w "$RAY_NODELIST" --ntasks-per-node=1 \
+  singularity exec --contain --cleanenv --no-home --pwd /tmp "${CODE_BINDS[@]}" \
+  "$CONTAINER" env PYTHONPATH="$CODE_PYTHONPATH" "$PYTHON_BIN" -m uvicorn open_instruct.code_utils.api:app \
   --host 127.0.0.1 --port {{ config.code_api.port }} --workers {{ config.code_api.workers }} --log-level warning &
 CODE_API_PID=$!
 code_ready=0
 for _ in $(seq 1 90); do
-  if srun --overlap --gpu-bind=none --nodes="$SLURM_NNODES" --ntasks="$SLURM_NNODES" --ntasks-per-node=1 \
+  if srun --overlap --gpu-bind=none --nodes="$RAY_NNODES" --ntasks="$RAY_NNODES" -w "$RAY_NODELIST" --ntasks-per-node=1 \
     bash -c 'curl -sf http://127.0.0.1:{{ config.code_api.port }}/health | grep -q healthy' >/dev/null 2>&1; then
     code_ready=1
     break
@@ -140,18 +205,22 @@ for _ in $(seq 1 90); do
   sleep 2
 done
 if [[ "$code_ready" != 1 ]]; then echo "Code execution server did not become ready on every node" >&2; exit 4; fi
-echo "Code execution server ready on ${SLURM_NNODES} nodes (127.0.0.1:{{ config.code_api.port }})"
+echo "Code execution server ready on ${RAY_NNODES} nodes (127.0.0.1:{{ config.code_api.port }})"
 {% endif %}
 {% if config.search_api %}
 # Offline Wikipedia search for the wiki_search tool, one server per node on 127.0.0.1 (tool actors can run on any
-# node). It runs from the search venv on the host and loads its languages in the background while Ray starts; the
-# wait before the backend launch below checks that every node has loaded all of them.
-srun --label --overlap --gpu-bind=none --nodes="$SLURM_NNODES" --ntasks="$SLURM_NNODES" --ntasks-per-node=1 \
+# node). It runs from the search venv on the host (search_api.python) or, without one, with the backend python in
+# the container (bm25s and PyStemmer on platform.python_path), and loads its languages in the background while
+# Ray starts; the wait before the backend launch below checks that every node has loaded all of them.
+{% if config.search_api.python %}srun --label --overlap --gpu-bind=none --nodes="$RAY_NNODES" --ntasks="$RAY_NNODES" -w "$RAY_NODELIST" --ntasks-per-node=1 \
   bash -c 'exec {{ config.search_api.python | tojson }} "$0/scripts/wiki_search.py" serve --root {{ config.search_api.root | tojson }} --host 127.0.0.1 --port {{ config.search_api.port }} --preload {{ config.search_api.languages | join(" ") }} --workers {{ config.search_api.workers }} > "logs/${SLURM_JOB_ID}.search.$(hostname -s).log" 2>&1' "$CONTROL_ROOT" &
-SEARCH_API_PID=$!
+{% else %}srun --label --overlap --gpu-bind=none --nodes="$RAY_NNODES" --ntasks="$RAY_NNODES" -w "$RAY_NODELIST" --ntasks-per-node=1 \
+  singularity exec -B "$BIND" "$CONTAINER" env -u ROCR_VISIBLE_DEVICES PYTHONPATH="$PYTHONPATH" \
+  bash -c 'exec "$PYTHON_BIN" "$0/scripts/wiki_search.py" serve --root {{ config.search_api.root | tojson }} --host 127.0.0.1 --port {{ config.search_api.port }} --preload {{ config.search_api.languages | join(" ") }} --workers {{ config.search_api.workers }} > "logs/${SLURM_JOB_ID}.search.$(hostname -s).log" 2>&1' "$CONTROL_ROOT" &
+{% endif %}SEARCH_API_PID=$!
 {% endif %}
-echo "Preflight: ${SLURM_NNODES} nodes, ${GPUS_PER_NODE} GPUs/node, head=${RAY_ADDRESS}"
-srun --label --gpu-bind=none singularity exec {{ accelerator_flag }} -B "$BIND" "$CONTAINER" \
+echo "Preflight: ${RAY_NNODES} nodes, ${GPUS_PER_NODE} GPUs/node, head=${RAY_ADDRESS}"
+srun --label --gpu-bind=none --nodes="$RAY_NNODES" --ntasks="$RAY_NNODES" --ntasks-per-node=1 -w "$RAY_NODELIST" singularity exec {{ accelerator_flag }} -B "$BIND" "$CONTAINER" \
   env -u ROCR_VISIBLE_DEVICES PYTHONPATH="$PYTHONPATH" "$PYTHON_BIN" "$CONTROL_ROOT/scripts/preflight_gpu.py" \
   --accelerator {{ config.platform.accelerator }} --gpus "$GPUS_PER_NODE" --backend {{ config.backend.kind }}{% if config.distillation %}{% for teacher in config.distillation.teachers %} \
   --teacher-engine {{ teacher.inference.engine }}{% endfor %}{% endif %}
@@ -160,27 +229,45 @@ srun --label --gpu-bind=none singularity exec {{ accelerator_flag }} -B "$BIND" 
 # devices from a long-lived overlapping step, so make this the primary step
 # and request every GCD explicitly. The short control steps below use
 # --overlap and do not execute GPU work themselves.
-srun --label --gpu-bind=none --gpus-per-task={% if config.platform.accelerator == "rocm" %}mi250:{% endif %}"$GPUS_PER_NODE" \
-  --nodes="$SLURM_NNODES" --ntasks="$SLURM_NNODES" --ntasks-per-node=1 \
+{% if config.reward_model and config.reward_model.nodes == 0 %}{% set rm = config.reward_model %}srun --label --gpu-bind=none --gpus-per-task={% if config.platform.accelerator == "rocm" %}mi250:{% endif %}"$GPUS_PER_NODE" \
+  --nodes="$RAY_NNODES" --ntasks="$RAY_NNODES" -w "$RAY_NODELIST" --ntasks-per-node=1 \
+  env CONTROL_ROOT="$CONTROL_ROOT" CONTAINER="$CONTAINER" BIND="$BIND" ACCELERATOR={{ config.platform.accelerator | tojson }} ACCELERATOR_FLAG={{ accelerator_flag | tojson }} \
+  PYTHONPATH="$PYTHONPATH" RAY_TMPDIR="$RAY_TMP" RAY_BIN="$RAY_BIN" \
+  HEAD_IP="$HEAD_IP" RAY_PORT="$RAY_PORT" GPUS_PER_NODE="$GPUS_PER_NODE" RAY_NNODES="$RAY_NNODES" \
+  SHARED_RM_GPUS={{ config.shared_rm_gpus }} RM_SERVERS="$RM_SERVERS" \
+  RM={{ rm.path | tojson }} RM_CONTAINER={{ rm.container | tojson }} \
+  REGISTRY="$OELLM_RM_REGISTRY" TOKEN_FILE="$OELLM_RM_TOKEN_FILE" LOG_DIR="$RM_RUN/logs" \
+  TP={{ rm.tensor_parallel_size }} RM_PORT={{ rm.port }} RM_STAGE={{ 1 if rm.stage_to_local else 0 }} \
+  bash "$CONTROL_ROOT/scripts/ray_and_rm_node.sh" &
+RAY_STEP_PID=$!
+RM_STEP_PID=$RAY_STEP_PID
+{% else %}srun --label --gpu-bind=none --gpus-per-task={% if config.platform.accelerator == "rocm" %}mi250:{% endif %}"$GPUS_PER_NODE" \
+  --nodes="$RAY_NNODES" --ntasks="$RAY_NNODES" -w "$RAY_NODELIST" --ntasks-per-node=1 \
   singularity exec {{ accelerator_flag }} -B "$BIND" "$CONTAINER" \
   env -u ROCR_VISIBLE_DEVICES PYTHONPATH="$PYTHONPATH" RAY_TMPDIR="$RAY_TMP" RAY_BIN="$RAY_BIN" \
   bash "$CONTROL_ROOT/scripts/ray_node.sh" "$HEAD_IP" "$RAY_PORT" "$GPUS_PER_NODE" &
 RAY_STEP_PID=$!
+{% endif %}
 
 ready=0
+ray_status=""
 for _ in $(seq 1 60); do
-  if srun --overlap --nodes=1 --ntasks=1 -w "$HEAD_NODE" singularity exec {{ accelerator_flag }} -B "$BIND" \
-    "$CONTAINER" env -u ROCR_VISIBLE_DEVICES "$RAY_BIN" status --address="$RAY_ADDRESS" >/dev/null 2>&1; then
+  if ray_status="$(srun --overlap --nodes=1 --ntasks=1 -w "$HEAD_NODE" singularity exec {{ accelerator_flag }} -B "$BIND" \
+    "$CONTAINER" env -u ROCR_VISIBLE_DEVICES PYTHONPATH="$PYTHONPATH" "$RAY_BIN" status --address="$RAY_ADDRESS" 2>&1)"; then
     ready=1
     break
   fi
   sleep 2
 done
-if [[ "$ready" != 1 ]]; then echo "Ray did not become ready" >&2; exit 3; fi
+if [[ "$ready" != 1 ]]; then
+  echo "Ray did not become ready; the last ray status said:" >&2
+  tail -n 20 <<< "$ray_status" >&2
+  exit 3
+fi
 {% if config.search_api %}
 search_ready=0
 for _ in $(seq 1 {{ config.search_api.ready_timeout_minutes * 6 }}); do
-  if srun --overlap --gpu-bind=none --nodes="$SLURM_NNODES" --ntasks="$SLURM_NNODES" --ntasks-per-node=1 \
+  if srun --overlap --gpu-bind=none --nodes="$RAY_NNODES" --ntasks="$RAY_NNODES" -w "$RAY_NODELIST" --ntasks-per-node=1 \
     bash -c 'test "$(curl -sf http://127.0.0.1:{{ config.search_api.port }}/health | grep -o "\"[a-z][a-z]\"" | grep -vc "\"ok\"")" -ge {{ config.search_api.languages | length }}' >/dev/null 2>&1; then
     search_ready=1
     break
@@ -189,11 +276,43 @@ for _ in $(seq 1 {{ config.search_api.ready_timeout_minutes * 6 }}); do
   sleep 10
 done
 if [[ "$search_ready" != 1 ]]; then echo "Search server not ready on every node" >&2; tail -5 logs/"${SLURM_JOB_ID}".search.*.log >&2; exit 4; fi
-echo "Search server ready on ${SLURM_NNODES} nodes (127.0.0.1:{{ config.search_api.port }}, {{ config.search_api.languages | length }} languages)"
+echo "Search server ready on ${RAY_NNODES} nodes (127.0.0.1:{{ config.search_api.port }}, {{ config.search_api.languages | length }} languages)"
+{% endif %}
+{% if config.reward_model %}
+rm_ready=0
+for _ in $(seq 1 {{ config.reward_model.ready_timeout_minutes * 6 }}); do
+  healthy=0
+  for entry in "$OELLM_RM_REGISTRY"/*.json; do
+    [[ -e "$entry" ]] || continue
+    url="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["url"])' "$entry" 2>/dev/null)" || continue
+    curl -sf "$url/health" >/dev/null 2>&1 && healthy=$((healthy + 1))
+  done
+  if [[ "$healthy" -ge "$RM_SERVERS" ]]; then rm_ready=1; break; fi
+  if ! kill -0 "$RM_STEP_PID" 2>/dev/null; then break; fi
+  sleep 10
+done
+if [[ "$rm_ready" != 1 ]]; then echo "Reward-model servers not ready ($healthy of $RM_SERVERS); see $RM_RUN/logs" >&2; exit 5; fi
+echo "Reward-model servers ready: $RM_SERVERS on $RM_NODELIST"
 {% endif %}
 {% if config.backend.kind == "verl_opd" %}echo "Launching on-policy distillation with colocated student rollout and a dedicated teacher pool"
 {% else %}echo "Launching online {{ config.task.kind }} RLVR with native learner-to-vLLM weight transfer"
 {% endif %}srun --label --overlap --gpu-bind=none --nodes=1 --ntasks=1 -w "$HEAD_NODE" \
   singularity exec {{ accelerator_flag }} -B "$BIND" "$CONTAINER" \
   env -u ROCR_VISIBLE_DEVICES PYTHONPATH="$PYTHONPATH" RAY_ADDRESS="$RAY_ADDRESS" WANDB_MODE="$WANDB_MODE" \
-  "$PYTHON_BIN" -m oellm_rlvr.cli run-backend --config "$CONFIG"
+  "$PYTHON_BIN" -m oellm_rlvr.cli run-backend --config "$CONFIG"{% if config.reward_model %} &
+DRIVER_PID=$!
+# Watchdog: a reward-model data error, too many unscored groups (OELLM_RM_FATAL_FILE) or the reward servers
+# exiting stop the run here, instead of training without rewards or waiting for the walltime.
+rm_stop=""
+while kill -0 "$DRIVER_PID" 2>/dev/null; do
+  if [[ -s "$OELLM_RM_FATAL_FILE" ]]; then rm_stop="reward model: $(head -c 2000 "$OELLM_RM_FATAL_FILE")"; break; fi
+  if ! kill -0 "$RM_STEP_PID" 2>/dev/null; then rm_stop="the reward-model servers exited; see $RM_RUN/logs"; break; fi
+  sleep 15
+done
+if [[ -n "$rm_stop" ]]; then
+  echo "Stopping the run: $rm_stop" >&2
+  kill "$DRIVER_PID" 2>/dev/null || true
+  wait "$DRIVER_PID" 2>/dev/null || true
+  exit 6
+fi
+wait "$DRIVER_PID"{% endif %}

@@ -26,6 +26,11 @@ class BackendRolloutReport:
     timeout_count: int
     tool_format_error_trajectories: int
     rewards_by_group: dict[str, list[float]]
+    # reward_model rows (RLAIF, docs/rlaif.md), from each sample's rollout_state["info"]
+    reward_model_samples: int = 0
+    reward_model_scored: int = 0
+    reward_model_errors: int = 0          # samples of groups the servers could not score (infra or data)
+    reward_model_mean_raw: float | None = None
 
     def as_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -54,6 +59,8 @@ def inspect_backend_rollouts(path: str | Path) -> BackendRolloutReport:
     truncations = 0
     timeouts = 0
     format_errors = 0
+    rm_samples = rm_scored = rm_errors = 0
+    rm_raw: list[float] = []
 
     for line_number, item in enumerate(items, start=1):
         try:
@@ -74,6 +81,13 @@ def inspect_backend_rollouts(path: str | Path) -> BackendRolloutReport:
             done_values.append(bool(rollout_state["done"]))
         timeouts += bool(rollout_state.get("timeout", False))
         format_errors += bool(request_info.get("tool_errors", ""))
+        info = rollout_state.get("info") or {}
+        if info.get("env_name") == "reward_model":
+            rm_samples += 1
+            rm_scored += int(info.get("rm_scored", 0))
+            rm_errors += int(info.get("rm_infra_error", 0)) + int(info.get("rm_data_error", 0))
+            if "rm_raw" in info:
+                rm_raw.append(float(info["rm_raw"]))
 
     mixed = sum(pstdev(values) > 0 for values in groups.values())
     nonzero_advantages = sum(abs(value) > 1e-12 for value in advantages)
@@ -95,4 +109,8 @@ def inspect_backend_rollouts(path: str | Path) -> BackendRolloutReport:
         timeout_count=timeouts,
         tool_format_error_trajectories=format_errors,
         rewards_by_group=rewards_by_group,
+        reward_model_samples=rm_samples,
+        reward_model_scored=rm_scored,
+        reward_model_errors=rm_errors,
+        reward_model_mean_raw=fmean(rm_raw) if rm_raw else None,
     )

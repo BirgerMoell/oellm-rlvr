@@ -61,3 +61,19 @@ def test_inspect_rollouts_rejects_aggregate_accuracy_without_group_variance(tmp_
 def test_inspect_rollouts_rejects_empty_file(tmp_path) -> None:
     with pytest.raises(ValueError, match="no rollout records"):
         inspect_backend_rollouts(_write(tmp_path, []))
+
+
+def test_inspect_rollouts_counts_reward_model_samples_and_errors(tmp_path) -> None:
+    def rm_row(prompt, reward, **info):
+        row = _row(prompt, reward)
+        row["request_info"]["rollout_state"]["info"] = {"env_name": "reward_model", "rm_scored": 0,
+                                                        "rm_infra_error": 0, "rm_data_error": 0, **info}
+        return row
+
+    path = _write(tmp_path, [
+        rm_row(0, 1.5, rm_scored=1, rm_raw=1.5), rm_row(0, -0.5, rm_scored=1, rm_raw=-0.5),
+        rm_row(1, 0.0, rm_infra_error=1), rm_row(1, 0.0, rm_infra_error=1), _row(2, 1.0), _row(2, 0.0),
+    ])
+    report = inspect_backend_rollouts(path)
+    assert (report.reward_model_samples, report.reward_model_scored, report.reward_model_errors) == (4, 2, 2)
+    assert report.reward_model_mean_raw == 0.5

@@ -109,7 +109,7 @@ def _build_tmax_backend_argv(config: RunConfig) -> list[str]:
             "false",
             "--save_traces",
             "--save_trainer_logprobs",
-            "true",
+            "true" if config.output.save_trainer_logprobs else "false",
             "--verification_reward",
             "1.0",
             "--checkpoint_state_freq",
@@ -140,6 +140,8 @@ def _build_tmax_backend_argv(config: RunConfig) -> list[str]:
         argv.extend(["--filter_zero_std_samples", "false"])
     if config.rollout.gdn_prefill_backend:
         argv.extend(["--vllm_gdn_prefill_backend", config.rollout.gdn_prefill_backend])
+    if config.rollout.inference_batch_size is not None:
+        argv.extend(["--vllm_inference_batch_size", str(config.rollout.inference_batch_size)])
     if config.rollout.inflight_updates:
         argv.extend(["--inflight_updates", "true"])
     if config.output.with_tracking and config.output.wandb_mode != "disabled":
@@ -147,6 +149,12 @@ def _build_tmax_backend_argv(config: RunConfig) -> list[str]:
         argv.extend(["--wandb_entity", config.output.wandb_entity])
     if config.training.use_liger_loss:
         argv.extend(["--lm_head_fp32", "true", "--use_liger_grpo_loss", "--liger_grpo_loss_chunk_size", "8"])
+    if config.model.local_path and config.model.stage_to_local:
+        # The launcher points --model_name_or_path at the job's node-local copy (/tmp/oellm-ray-<job>/...), and TMAX
+        # uses that as the tokenizer path, which is part of its dataset cache key: every job would then tokenize
+        # the whole pool again (27 min for 126,859 RLAIF prompts, job 24015478). The staged copy is a cp -a of
+        # local_path, so its tokenizer is the same; the stable path keeps the cache valid across jobs.
+        argv.extend(["--tokenizer_name_or_path", config.model.local_path])
     if config.training.loss == "dppo":
         argv.extend(
             [

@@ -38,6 +38,7 @@ for task formats and sandbox safety.
 | Inspect completed experiments | [Experiment history](docs/experiment-history.md) and its dated qualification records |
 | Explore future stages | [Progressive RL plan](docs/progressive-rl-runbook.md) |
 | Plan the post-SFT/DPO RL stage (pools, tiers, rewards) | [Stage 5 RL plan](docs/oellm9b-stage5-rl-plan.md) |
+| Reward open-ended prompts with a learned reward model (RLAIF) | [RLAIF](docs/rlaif.md) |
 
 Plans and YAML configurations are **not** claims that a job has run. [Experiment history](docs/experiment-history.md)
 labels completed, failed, and proposed work separately. Do not submit an example configuration unchanged: its
@@ -49,6 +50,15 @@ The `configs/leonardo-*.yaml` files and `scripts/leonardo_*.sh` read the Slurm a
 environment (`${OELLM_ACCOUNT}`, `${OELLM_WORK}`, `${OELLM_SCRATCH}`) instead of hard-coding them. Copy
 `leonardo.env.example` to `leonardo.env` (git-ignored), fill it in and `source leonardo.env` before `render-slurm` or
 running a script; the rendered job exports the values it needs. An unset variable is an error.
+
+## Site settings (LUMI)
+
+The `configs/lumi-rlaif-*.yaml` [RLAIF](docs/rlaif.md) configs read the same variables from `lumi.env`
+(git-ignored; template `lumi.env.example`). As on Leonardo, they keep everything under `${OELLM_SCRATCH}/oellm-rl`.
+
+They run TMAX with the image's python and a path-only runtime that `scripts/build_lumi_runtime.sh` builds, with no
+venv ([LUMI runbook](docs/lumi.md), section 2). Older LUMI configs still contain the absolute paths and image of
+their original runs; adapt them as the [first-run guide](docs/first-rl-run.md) describes.
 
 ## Local validation (no GPU job)
 

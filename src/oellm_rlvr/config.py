@@ -29,6 +29,9 @@ class PlatformConfig(StrictModel):
     binds: list[str] = Field(default_factory=lambda: ["/scratch", "/project", "/flash", "/appl"])
     ray_port: int = Field(default=6379, ge=1024, le=65535)
     network_interface: str | None = None
+    # Extra PYTHONPATH entries after the control plane and backend sources, before the image's packages: a
+    # path-only runtime (unpacked packages, OLMo-core sources) for the container's python, instead of a venv.
+    python_path: list[str] = Field(default_factory=list)
 
 
 class VerlRuntimeConfig(StrictModel):
@@ -57,6 +60,9 @@ class BackendConfig(StrictModel):
     repo_path: str
     commit: str
     python: str = "python"
+    # Ray's command-line launcher. Default: `ray` next to `python`. A relative path is taken from the control
+    # root: `scripts/ray_module.sh` runs Ray's entry point with `python` (Ray unpacked on platform.python_path).
+    ray_bin: str | None = None
     script: str | None = None
     verl: VerlRuntimeConfig | None = None
     extra_args: list[str] = Field(default_factory=list)
@@ -120,12 +126,12 @@ class SandboxConfig(StrictModel):
 
 class SearchApiConfig(StrictModel):
     """Offline Wikipedia search (oellm_rlvr.wiki_search) for the ``wiki_search`` tool: one server per node on
-    127.0.0.1, started from the search venv (bm25s, PyStemmer, fastapi) before Ray. Tool calls run in Ray actors that
-    can land on any node, so every node serves the full index. Languages load in the background; the launcher waits
-    until every node reports all of them on /health."""
+    127.0.0.1, started before Ray from the search venv (bm25s, PyStemmer, fastapi) or, without one, in the
+    container. Tool calls run in Ray actors that can land on any node, so every node serves the full index.
+    Languages load in the background; the launcher waits until every node reports all of them on /health."""
 
     root: str                    # leads/<lang>.parquet + index/<lang>/ (scripts/leonardo_wiki_search_index.sbatch)
-    python: str                  # search venv interpreter
+    python: str | None = None    # search venv interpreter on the host; None: the backend python in the container
     port: int = Field(default=18090, ge=1024, le=65535)
     languages: list[str] = Field(default_factory=lambda: ["en", "de", "fr", "es", "it", "nl", "sv", "pl", "pt", "fi"])
     num_results: int = Field(default=5, ge=1, le=20)
@@ -147,6 +153,63 @@ class CodeApiConfig(StrictModel):
     workers: int = Field(default=16, ge=1)
     max_execution_time: float = Field(default=2.0, gt=0)
     binary_reward: bool = True   # reward 1 only if every hidden test passes (TMAX default is the pass rate)
+
+
+class RewardModelConfig(StrictModel):
+    """Learned reward model (RLAIF, docs/rlaif.md) for rows whose ``dataset`` is ``reward_model``.
+
+    The servers (scripts/reward_model_server.py, vLLM pooling) run on the last ``nodes`` nodes of the allocation,
+    outside the Ray cluster, in their own container (vLLM >= 0.26). Each node runs ``gpus_per_node /
+    tensor_parallel_size`` servers. The ``reward_model`` verifier in the rollout actors scores each prompt's samples
+    with one request (found through a registry directory, authenticated with a per-job token). Rewards: the RM's
+    score of the answer, times ``weight``; fixed values for outputs without an answer; one constant for every sample
+    of a group the servers could not score within ``deadline_seconds`` (no advantage, so no update from it). A data
+    error, ``breaker_failures`` unscored groups among an engine's last ``breaker_window``, or the servers exiting
+    stop the run.
+    """
+
+    path: str                    # served RM directory: text config, renamed weights, reward_model.json
+    container: str               # image for the servers (LUMI: lumi-multitorch 2026-10-28 or newer, vLLM 0.26)
+    nodes: int = Field(default=1, ge=0)          # 0: share the last Ray node (requires ``servers``)
+    servers: int | None = Field(default=None, ge=1)  # shared-node server count when ``nodes == 0``
+    tensor_parallel_size: int = Field(default=2, ge=1)
+    port: int = Field(default=8100, ge=1024, le=65535)
+    stage_to_local: bool = True  # copy the RM to the node's RAM disk first (Lustre loading is slow on LUMI)
+    weight: float = Field(default=1.0, gt=0)      # verifier weight; scales the fixed rewards too
+    truncated_reward: float = -4.0                # output cut by the token budget (no end of sequence)
+    no_answer_reward: float = -4.0                # thinking without a closed trace, or a think tag in the answer
+    not_scored_reward: float = 0.0                # every sample of a group the servers could not score
+    deadline_seconds: float = Field(default=1800.0, gt=0)     # how long one group is retried
+    breaker_failures: int = Field(default=10, ge=1)
+    breaker_window: int = Field(default=50, ge=1)
+    ready_timeout_minutes: int = Field(default=30, ge=1)
+    request_timeout_seconds: float = Field(default=1200.0, gt=0)
+
+    @model_validator(mode="after")
+    def check_rewards(self) -> RewardModelConfig:
+        if self.breaker_failures > self.breaker_window:
+            raise ValueError("reward_model.breaker_failures cannot exceed breaker_window")
+        if self.nodes == 0 and self.servers is None:
+            raise ValueError("reward_model.servers must be set when reward_model.nodes=0")
+        if self.nodes > 0 and self.servers is not None:
+            raise ValueError("reward_model.servers is only supported when reward_model.nodes=0")
+        return self
+
+
+def extra_arg(args: list[str], name: str) -> str | None:
+    """The value of a TMAX flag in backend.extra_args ("true" for a bare flag), or None; the last one wins."""
+    value = None
+    for i, arg in enumerate(args):
+        if arg == name:
+            following = args[i + 1] if i + 1 < len(args) else None
+            value = "true" if following is None or following.startswith("--") else following
+        elif arg.startswith(name + "="):
+            value = arg.split("=", 1)[1]
+    return value
+
+
+def _true(value: str | None) -> bool:
+    return value is not None and value.strip().lower() in ("true", "1", "yes")
 
 
 class TaskConfig(StrictModel):
@@ -186,6 +249,19 @@ class RolloutConfig(StrictModel):
     enforce_eager: bool = False
     gdn_prefill_backend: str | None = "triton"
     colocate_with_learner: bool = False
+    # TMAX drops a prompt's results when the policy version they were requested under is more than async_steps
+    # updates old, and replaces the prompt. A group finishes with its longest answer, so this drops long answers
+    # (docs/rlaif.md). A value here replaces async_steps as that limit (OELLM_MAX_RESULT_AGE_STEPS); unset keeps
+    # TMAX's rule.
+    max_result_age_steps: int | None = Field(default=None, ge=1)
+    # Optional override for per-engine vLLM in-flight concurrency (number of active requests per engine).
+    inference_batch_size: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def validate_result_age(self) -> "RolloutConfig":
+        if self.max_result_age_steps is not None and self.max_result_age_steps < self.async_steps:
+            raise ValueError("rollout.max_result_age_steps must be at least rollout.async_steps")
+        return self
 
 
 class TeacherInferenceConfig(StrictModel):
@@ -305,6 +381,7 @@ class OutputConfig(StrictModel):
     with_tracking: bool = True
     wandb_mode: Literal["online", "offline", "disabled"] = "offline"
     wandb_entity: str | None = None
+    save_trainer_logprobs: bool = True
 
     @model_validator(mode="after")
     def tracking_needs_entity(self) -> OutputConfig:
@@ -338,20 +415,84 @@ class RunConfig(StrictModel):
     distillation: DistillationConfig | None = None
     code_api: CodeApiConfig | None = None
     search_api: SearchApiConfig | None = None
+    reward_model: RewardModelConfig | None = None
     environment: dict[str, str] = Field(default_factory=dict)
+
+    @property
+    def ray_nodes(self) -> int:
+        """nodes of the Ray cluster (dedicated reward-model nodes are not part of it)"""
+        return self.platform.nodes - (self.reward_model.nodes if self.reward_model else 0)
+
+    @property
+    def reward_model_servers(self) -> int:
+        if not self.reward_model:
+            return 0
+        rm = self.reward_model
+        if rm.nodes == 0:
+            return int(rm.servers or 0)
+        return rm.nodes * (self.platform.gpus_per_node // rm.tensor_parallel_size)
+
+    @property
+    def reward_model_gpus(self) -> int:
+        if not self.reward_model:
+            return 0
+        return self.reward_model_servers * self.reward_model.tensor_parallel_size
+
+    @property
+    def shared_rm_gpus(self) -> int:
+        if not self.reward_model or self.reward_model.nodes > 0:
+            return 0
+        return self.reward_model_gpus
 
     @model_validator(mode="after")
     def validate_topology(self) -> RunConfig:
+        if self.reward_model is not None:
+            rm = self.reward_model
+            if self.backend.kind != "tmax":
+                raise ValueError("reward_model rewards are implemented for the TMAX backend")
+            if rm.nodes >= self.platform.nodes:
+                raise ValueError("reward_model.nodes must leave at least one node for the Ray cluster")
+            if rm.nodes > 0 and self.platform.gpus_per_node % rm.tensor_parallel_size:
+                raise ValueError("reward_model.tensor_parallel_size must divide gpus_per_node")
+            if rm.nodes == 0 and self.shared_rm_gpus >= self.platform.gpus_per_node:
+                raise ValueError("shared-node reward_model GPUs must leave at least one GPU for Ray")
+            if self.environment.get("OELLM_PATCH_REWARD_MODEL_VERIFIER") != "1":
+                raise ValueError("reward_model needs environment OELLM_PATCH_REWARD_MODEL_VERIFIER=1")
+            extra = self.backend.extra_args
+            # The policy must see each conversation exactly as it is (the verifier checks it at run time too).
+            if self.task.system_prompt_file or extra_arg(extra, "--system_prompt_override_file") is not None:
+                raise ValueError("reward_model runs must not override the system prompt")
+            # non_stop_penalty runs after the verifiers and replaces the score of every truncated sample: it would
+            # override reward_model.truncated_reward and give truncated samples of unscored groups an advantage.
+            if _true(extra_arg(extra, "--non_stop_penalty")):
+                raise ValueError("--non_stop_penalty would override reward_model.truncated_reward; "
+                                 "set the truncation reward there (docs/rlaif.md)")
+            # RM rows never submit through a tool, so this mask would drop all of them.
+            if _true(extra_arg(extra, "--mask_non_submitting_completions")):
+                raise ValueError("--mask_non_submitting_completions would mask every reward_model sample")
+            if extra_arg(extra, "--advantage_normalization_type") not in (None, "centered", "standard"):
+                raise ValueError("reward-model logits need centered (or standard) advantages; maxrl divides by "
+                                 "the group mean, which is meaningless for logits")
         learners = self.training.learner_gpus_per_node
-        if len(learners) > self.platform.nodes:
-            raise ValueError("learner_gpus_per_node has more entries than allocated nodes")
+        ray_cpus = self.environment.get("RAY_NUM_CPUS")
+        if ray_cpus is not None and self.backend.kind == "tmax" and learners:
+            # TMAX's learner placement group asks for 10 CPUs per learner GPU on a node (grpo_fast.py); fewer
+            # CPUs make it unschedulable, and the job waits for its walltime without an error.
+            if not ray_cpus.isdigit() or int(ray_cpus) < 10 * max(learners):
+                raise ValueError(f"RAY_NUM_CPUS={ray_cpus} cannot hold {max(learners)} learners on a node "
+                                 f"(TMAX reserves 10 CPUs per learner GPU); remove it or raise it")
+        if len(learners) > self.ray_nodes:
+            raise ValueError("learner_gpus_per_node has more entries than allocated (Ray) nodes")
         if any(n < 1 or n > self.platform.gpus_per_node for n in learners):
             raise ValueError("every learner_gpus_per_node value must be in [1, gpus_per_node]")
+        if self.shared_rm_gpus and len(learners) == self.ray_nodes:
+            if learners[-1] + self.shared_rm_gpus > self.platform.gpus_per_node:
+                raise ValueError("learner_gpus_per_node on the shared node exceeds remaining non-RM GPUs")
         learner_total = sum(learners)
         rollout_total = self.rollout.engines * self.rollout.tensor_parallel_size
         physical_rollout_total = 0 if self.rollout.colocate_with_learner else rollout_total
         teacher_total = self.distillation.gpu_count if self.distillation else 0
-        capacity = self.platform.nodes * self.platform.gpus_per_node
+        capacity = self.ray_nodes * self.platform.gpus_per_node - self.shared_rm_gpus
         if learner_total + physical_rollout_total + teacher_total > capacity:
             raise ValueError(
                 f"topology requests {learner_total} learner + {physical_rollout_total} rollout + "
