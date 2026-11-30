@@ -4,25 +4,92 @@
 
 Use shared project or scratch storage for the control repository, the pinned TMAX checkout, model snapshots, datasets, task images, outputs, Hugging Face cache, and the Python venv. Record each Git commit and dataset/model revision. Compute nodes are offline, so a missing artifact will fail after allocation.
 
-The default runtime is:
+The default image is:
 
 ```text
-/appl/local/laifs/containers/lumi-multitorch-u24r70f21m50t210-20260807_115122/
-  lumi-multitorch-full-u24r70f21m50t210-20260807_115122.sif
+/appl/local/laifs/containers/lumi-multitorch-u24r70f21m50t210-20261123_101228/
+  lumi-multitorch-full-u24r70f21m50t210-20261123_101228.sif
 ```
 
-It provides PyTorch 2.10 ROCm 7, gfx90a vLLM 0.22.1 with native weight transfer, Transformers 5.10, DeepSpeed, PyArrow, and LUMI's Slingshot/RCCL integration. The bootstrap adds Ray and missing backend libraries in a venv while retaining these system packages.
+It is LAIFS's patched rebuild of the 2026-08-07 image that Phase A and B qualified, which LAIFS lists as replaced
+after the emSign CA incident. Only ca-certificates, certifi, pip and boto3 changed. PyTorch 2.10 (ROCm 7), the gfx90a
+vLLM 0.22.1 build with native weight transfer, DeepSpeed 0.19.2 with a prebuilt `cpu_adam` op, Transformers
+5.10.1 and mcp 2.0.0 are the same builds, so every Phase-A patch applies unchanged. Configs of earlier runs still
+name the 2026-08-07 path. The 2026-10-28 image (vLLM 0.26) needs ports first: the weight-update patch and the
+hierarchical receiver use vLLM 0.22 internals. It does run the reward-model servers of RLAIF jobs, in their own
+step ([RLAIF](rlaif.md)).
 
 Generated jobs put Triton, TorchInductor, CUDA/HIP, MIOpen, XDG, and temporary compiler output under the
 job-specific node-local `RAY_TMP` directory. Do not let concurrent vLLM compilation fall back to `$HOME`:
 the shared home filesystem is small, and a full home produces misleading EngineCore GPU-init failures in
 addition to the direct LLVM `Disk quota exceeded` error.
 
-## 2. Bootstrap once
+## 2. Runtime: the image's python and a path-only overlay
 
-Run `scripts/bootstrap_lumi_env.sh` on a login node with network access. Do not use the backend's CUDA-oriented `uv sync`. Re-run bootstrap when the base SIF or pinned backend commit changes; do not mutate a venv used by an active run.
+TMAX needs a few packages the image lacks. `scripts/build_lumi_runtime.sh` unpacks them, without installing
+anything, into `${OELLM_SCRATCH}/oellm-rl/runtime/tmax-overlay` for the image's own python. It also checks out
+OLMo-core at TMAX's lock pin, stages NLTK's punkt data and checks out TMAX at the pinned commit. Run it once on a
+login node, which has network access; compute nodes are offline:
 
-After bootstrapping, stage `hamishivi/Qwen3.5-2B` on shared storage. Keep the canonical repository ID in
+```bash
+source lumi.env                      # template: lumi.env.example
+bash scripts/build_lumi_runtime.sh   # then: scripts/check_lumi_runtime.py runs in the image
+```
+
+- **Packages.** Ray 2.54.0 (the Phase-A version) and lingua 2.2.0, which `multilingual_math` needs, are compiled
+  cp312 wheels. The other 14 are pure Python: cached-path, dataclass-extensions, bettermap, beaker-py, backoff,
+  immutabledict, langdetect, litellm 1.75.0, openenv-core 0.3.0, fastmcp-slim, py-key-value-aio, beartype,
+  exceptiongroup and antlr4 4.11, whose dist-info sympy's LaTeX parser checks. Every file is checked against its
+  sha256.
+- **How the set was found.** It is the import closure of `open_instruct.grpo_fast` with every Stage-5 and RLAIF
+  patch flag, found empirically in the image.
+- **Not needed.** liger-kernel (TMAX's own tiled loss is pure torch), flash-linear-attention (Qwen3.5 only),
+  hf-transfer and nvitop.
+
+Configs then use:
+
+```yaml
+platform:
+  python_path: ["${OELLM_SCRATCH}/oellm-rl/runtime/tmax-overlay", "${OELLM_SCRATCH}/oellm-rl/runtime/olmo-core/src"]
+backend:
+  python: /opt/venv/bin/python
+  ray_bin: scripts/ray_module.sh     # Ray's CLI entry point; there is no `ray` console script without pip
+```
+
+`python_path` goes on PYTHONPATH after the control plane's `src` (whose `sitecustomize.py` installs the
+`OELLM_PATCH_*` hooks in the driver and every Ray worker) and the TMAX checkout. Do not set PYTHONPATH through
+`environment:`, which would replace the whole path. An overlay must never contain a `sitecustomize.py`.
+
+The image defines its own PYTHONPATH (`/opt/venv/lib/python3.12/site-packages`), and inside the container it
+takes precedence over the host's. So the rendered job passes the full path explicitly
+(`env PYTHONPATH="$PYTHONPATH"`) to every step that runs Ray, the control plane or TMAX; Ray lives only in the
+overlay. Without it, job `24015133`'s readiness check could not import Ray. Host-side helpers in the job run
+`python3 -I`, because the host's Python 3.6 cannot parse the control plane's `sitecustomize.py`.
+
+**TMAX's dataset cache.** Before it starts any engine, TMAX tokenizes and filters the whole training pool and
+caches the result in `<TMAX checkout>/local_dataset_cache/<hash>`. The hash covers the dataset arguments and the
+tokenizer config. A job that finds its entry loads it in seconds. The RLAIF pool's 126,859 prompts took 27
+minutes on the GPU nodes (job `24015478`), with every GPU idle. Two things keep that off the GPU nodes:
+- With `stage_to_local`, the launcher points `--model_name_or_path` at the job's node-local copy, whose path
+  changes from job to job. `build_backend_argv` therefore passes `--tokenizer_name_or_path model.local_path`, so
+  the hash stays the same across jobs. The copy's tokenizer is the same file.
+- `scripts/cache_tmax_dataset.py` builds the entry on a login node from the job's own TMAX command line, with
+  `--cache_dataset_only`. It caps the tokenizer processes (`--cpus`, 24 by default) and makes TMAX's local
+  `ray.init()` small. At its defaults, Ray would detect 256 CPUs, start a worker for each and exceed the login
+  node's limit of 4,096 threads per user, and its object store would not fit the 64 GB per-process limit.
+  ```bash
+  singularity exec -B /pfs,/scratch,/project,/flash,/run/user/$(id -u) $SIF env PYTHONNOUSERSITE=1 \
+      XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR PYTHONPATH=$PWD/src /opt/venv/bin/python scripts/cache_tmax_dataset.py \
+      --config configs/lumi-rlaif-prelude-e8-search-rl-mixed-8node.yaml
+  ```
+  Run it once per pool and tokenizer, and not while a job could write the same entry.
+
+The code-execution server then runs with the image's python and binds only the TMAX sources and the overlay,
+read-only. The `wiki_search` server runs in the container when `search_api.python` is unset; bm25s and PyStemmer
+must then be on `python_path`. The older `scripts/bootstrap_lumi_env.sh` builds a pip venv instead; it is
+kept for the Phase-A configs.
+
+To reproduce the Qwen3.5-2B smokes, stage `hamishivi/Qwen3.5-2B` on shared storage. Keep the canonical repository ID in
 `model.name_or_path` and set `model.local_path` to the staged snapshot. The control-plane launcher resolves
 TMAX, Transformers, and vLLM to that local directory, so the offline compute job does not need a token or a
 complete Hugging Face cache layout.

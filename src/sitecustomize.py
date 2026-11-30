@@ -95,14 +95,25 @@ if os.environ.get("OELLM_PATCH_SWERL_APPTAINER_KWARGS") == "1":
 if (
     os.environ.get("OELLM_PATCH_RAY_ROCM_VISIBILITY") == "1"
     or os.environ.get("OELLM_WEIGHT_TRANSFER") == "hierarchical"
+    or os.environ.get("OELLM_PATCH_PACKED_WEIGHT_SYNC") == "1"
+    or os.environ.get("OELLM_VLLM_INFERENCE_BATCH_SIZE")
 ):
-    from oellm_rlvr.compat import patch_open_instruct_vllm_module, wrap_open_instruct_rocm_visibility
+    from oellm_rlvr.compat import (
+        patch_open_instruct_vllm_module,
+        patch_packed_weight_sync,
+        wrap_open_instruct_rocm_visibility,
+        wrap_vllm_inference_batch_size,
+    )
 
     def patch_open_instruct_vllm_compat(module):
         if os.environ.get("OELLM_PATCH_RAY_ROCM_VISIBILITY") == "1":
             wrap_open_instruct_rocm_visibility(module)
         if os.environ.get("OELLM_WEIGHT_TRANSFER") == "hierarchical":
             patch_open_instruct_vllm_module(module)
+        if os.environ.get("OELLM_PATCH_PACKED_WEIGHT_SYNC") == "1":
+            patch_packed_weight_sync(module)
+        if os.environ.get("OELLM_VLLM_INFERENCE_BATCH_SIZE"):
+            wrap_vllm_inference_batch_size(module)
 
     install_post_import_patch("open_instruct.vllm_utils", patch_open_instruct_vllm_compat)
 
@@ -168,3 +179,45 @@ if os.environ.get("OELLM_PATCH_EURL_VERIFIER") == "1":
         "open_instruct.ground_truth_utils",
         patch_eurl_verifier,
     )
+
+if os.environ.get("OELLM_MAX_RESULT_AGE_STEPS"):
+    from oellm_rlvr.compat import patch_result_age_limit
+
+    install_post_import_patch(
+        "open_instruct.data_loader",
+        patch_result_age_limit,
+    )
+
+if os.environ.get("OELLM_PATCH_CHUNKED_LOGPROBS") == "1":
+    from oellm_rlvr.compat import patch_chunked_logprobs
+
+    install_post_import_patch(
+        "open_instruct.grpo_utils",
+        patch_chunked_logprobs,
+    )
+
+if os.environ.get("OELLM_PATCH_REWARD_MODEL_VERIFIER") == "1":
+    from oellm_rlvr.compat import patch_reward_model_verifier
+
+    install_post_import_patch(
+        "open_instruct.ground_truth_utils",
+        patch_reward_model_verifier,
+    )
+
+if os.environ.get("OELLM_PATCH_BALANCED_PACKING") == "1":
+    from oellm_rlvr.compat import patch_balanced_packing
+
+    install_post_import_patch("open_instruct.rl_utils", patch_balanced_packing)
+    install_post_import_patch("open_instruct.data_loader", patch_balanced_packing)
+
+if os.environ.get("OELLM_PATCH_FAST_TILED_GRPO") == "1":
+    from oellm_rlvr.compat import patch_fast_tiled_grpo_trainer, patch_fast_tiled_grpo_utils
+
+    install_post_import_patch("open_instruct.grpo_utils", patch_fast_tiled_grpo_utils)
+    install_post_import_patch("open_instruct.grpo_fast", patch_fast_tiled_grpo_trainer)
+
+if os.environ.get("OELLM_PATCH_ZERO3_REF_CHECKPOINT") == "1":
+    from oellm_rlvr.compat import patch_zero3_ref_policy_load, patch_zero3_ref_policy_save_module
+
+    install_post_import_patch("open_instruct.grpo_fast", patch_zero3_ref_policy_save_module)
+    install_post_import_patch("open_instruct.model_utils", patch_zero3_ref_policy_load)
